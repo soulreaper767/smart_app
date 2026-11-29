@@ -1,10 +1,10 @@
 app_name = "smart_app"
 app_title = "Smart App"
 app_publisher = "Smart Chem"
-app_description = "Inquiry management and trading workflow automation, built on ERPNext v15."
+app_description = "Inquiry management and trading workflow automation, built on ERPNext v16."
 app_email = "admin@smartchem.local"
 app_license = "mit"
-app_version = "0.1.0"
+app_version = "0.2.0"
 
 # Fixtures
 # ------------------

@@ -3,7 +3,7 @@ name = "smart_app"
 authors = [
     { name = "Smart Chem", email = "admin@smartchem.local" }
 ]
-description = "Inquiry management and trading workflow automation, built on ERPNext v15."
+description = "Inquiry management and trading workflow automation, built on ERPNext v16."
 requires-python = ">=3.10"
 readme = "README.md"
 dynamic = ["version"]
