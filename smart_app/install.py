@@ -1107,6 +1107,7 @@ def setup_logistics_charts():
 	chart.group_by_type = "Count"
 	chart.group_by_based_on = "shipment_status"
 	chart.type = "Donut"
+	chart.filters_json = json.dumps([["Shipment", "docstatus", "!=", 2]])
 	chart.is_public = 1
 	chart.module = MODULE
 	chart.insert(ignore_permissions=True)
