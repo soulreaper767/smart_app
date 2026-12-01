@@ -337,6 +337,7 @@ def setup():
 	run_step(setup_indent_print_format, "indent print format")
 	run_step(setup_letter_head, "corporate letterhead (default, all print formats)")
 	run_step(setup_workspace, "workspace")
+	run_step(hide_manufacturing_workspace, "hide Manufacturing workspace from desk sidebar")
 	run_step(add_home_workspace_shortcut, "home workspace shortcut")
 	run_step(grant_inquiry_manager_workflow_access, "inquiry manager workflow access")
 	run_step(setup_module_profile, "restricted module profile")
@@ -3426,6 +3427,18 @@ LINK_CARDS = [
 		],
 	},
 ]
+
+
+def hide_manufacturing_workspace():
+	"""Smart Chemicals is a trading/indenting desk, not a manufacturer --
+	ERPNext's own Manufacturing workspace is irrelevant clutter on this
+	app's desk sidebar. Workspace.is_hidden just drops it from the
+	sidebar; the module/doctypes themselves are left untouched."""
+	if not frappe.db.exists("Workspace", "Manufacturing"):
+		return
+	if frappe.db.get_value("Workspace", "Manufacturing", "is_hidden"):
+		return
+	frappe.db.set_value("Workspace", "Manufacturing", "is_hidden", 1)
 
 
 def setup_workspace():
