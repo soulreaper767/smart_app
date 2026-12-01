@@ -1028,19 +1028,32 @@ def setup_commercial_charts():
 	`based_on` date field), so they'd need special-casing in that loop."""
 	if not frappe.db.exists("DocType", "Supplier"):
 		return
-	if frappe.db.exists("Dashboard Chart", "Suppliers by Country"):
-		return
-	chart = frappe.new_doc("Dashboard Chart")
-	chart.chart_name = "Suppliers by Country"
-	chart.chart_type = "Group By"
-	chart.document_type = "Supplier"
-	chart.group_by_type = "Count"
-	chart.group_by_based_on = "country"
-	chart.type = "Donut"
-	chart.filters_json = json.dumps([["Supplier", "disabled", "=", 0]])
-	chart.is_public = 1
-	chart.module = MODULE
-	chart.insert(ignore_permissions=True)
+
+	# Real bug, found 2026-12-01: this used to be `if ...: return` --
+	# a whole-function early exit the moment "Suppliers by Country" alone
+	# existed, on the false assumption that meant every chart below it
+	# had already been created too. In practice "Suppliers by Country" is
+	# the one that always succeeds first, so from the very next migrate
+	# after that, this guard short-circuited the function before the
+	# Indent/Purchase Order/Commission Invoice charts below were ever
+	# even attempted -- regardless of whether THEY existed yet. Scoped to
+	# just this one chart now, matching the other three below.
+	if not frappe.db.exists("Dashboard Chart", "Suppliers by Country"):
+		try:
+			chart = frappe.new_doc("Dashboard Chart")
+			chart.chart_name = "Suppliers by Country"
+			chart.chart_type = "Group By"
+			chart.document_type = "Supplier"
+			chart.group_by_type = "Count"
+			chart.group_by_based_on = "country"
+			chart.type = "Donut"
+			chart.filters_json = json.dumps([["Supplier", "disabled", "=", 0]])
+			chart.is_public = 1
+			chart.module = MODULE
+			chart.insert(ignore_permissions=True)
+		except Exception:
+			frappe.db.rollback()
+			frappe.log_error(title="setup_commercial_charts: Suppliers by Country")
 
 	# Each of the three charts below is wrapped in its own try/except --
 	# confirmed live (2026-11-30) that a single chart's insert() failing
