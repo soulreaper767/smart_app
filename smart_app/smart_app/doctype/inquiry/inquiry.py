@@ -191,34 +191,39 @@ def get_permission_query_conditions(user):
 def has_permission(doc, ptype="read", user=None):
 	"""Registered via hooks.py `has_permission`. Mirrors
 	get_permission_query_conditions for direct single-document access
-	(opening by URL/name bypasses list-view filters). Returns None ("no
-	opinion, evaluate normally") except to explicitly deny a Commercial
-	Manager/Officer *read* of a non-submitted Inquiry.
+	(opening by URL/name bypasses list-view filters): explicitly deny a
+	Commercial Manager/Officer *read* of a non-submitted Inquiry, and
+	otherwise defer to the normal role-permission result.
 
-	Deliberately scoped to ptype == "read" only, never write/submit/etc:
-	Frappe's own Document.check_permission() calls this same hook for every
-	permission type it evaluates, including internally as part of a save
-	(e.g. `frappe.client.set_value`, used by the Assign button) -- returning
-	False for a non-read ptype here caused a save that should have been
-	allowed (Commercial Manager writing to an already-submitted Inquiry) to
-	be rejected with a generic "does not have doctype access" error. The
-	actual goal -- Commercial Manager/Officer never see a draft at all --
-	is already fully achieved by gating just the read/list path; there's
-	nothing to additionally deny once someone has legitimately reached a
-	document via read access. get_permission_query_conditions above is
-	unaffected by this -- it only ever applies to list-style queries, never
-	to a direct save."""
+	IMPORTANT: must never return None. Frappe's own
+	has_controller_permissions (frappe/permissions.py) calls this hook for
+	EVERY ptype Document.check_permission() ever evaluates (create, write,
+	submit, cancel, delete -- not just read), and treats any falsy return
+	-- None included -- as an explicit, unconditional denial:
+	`if not controller_permission: return bool(controller_permission)`.
+	This function used to `return None` for every ptype != "read" on the
+	(incorrect, pre-v16-verification) assumption that None meant "no
+	opinion, evaluate normally" -- it actually meant "nobody but
+	Administrator may ever create/write/submit/cancel/delete an Inquiry,
+	full stop" (Administrator alone has an unconditional bypass earlier in
+	frappe.has_permission, which is why this was never caught against that
+	account). Returning True is the actual no-op here: per
+	has_controller_permissions' own docstring, a controller hook "can only
+	deny permission, [it] can not explicitly grant any permission that
+	wasn't already present" -- so True never grants anything beyond what
+	the role-permission system already allows, it only avoids the false
+	denial."""
 	if ptype != "read":
-		return None
+		return True
 
 	user = user or frappe.session.user
 	roles = set(frappe.get_roles(user))
 
 	if roles & COMMERCIAL_VIEW_EXEMPT_ROLES:
-		return None
+		return True
 	if roles & COMMERCIAL_VIEW_ROLES and doc.docstatus != 1:
 		return False
-	return None
+	return True
 
 
 def get_marketer_for_user(user):
