@@ -1042,18 +1042,32 @@ def setup_commercial_charts():
 	chart.module = MODULE
 	chart.insert(ignore_permissions=True)
 
-	if frappe.db.exists("DocType", "Indent") and not frappe.db.exists("Dashboard Chart", "Indents by Status"):
-		indent_chart = frappe.new_doc("Dashboard Chart")
-		indent_chart.chart_name = "Indents by Status"
-		indent_chart.chart_type = "Group By"
-		indent_chart.document_type = "Indent"
-		indent_chart.group_by_type = "Count"
-		indent_chart.group_by_based_on = "indent_status"
-		indent_chart.type = "Donut"
-		indent_chart.filters_json = json.dumps([["Indent", "docstatus", "!=", 2]])
-		indent_chart.is_public = 1
-		indent_chart.module = MODULE
-		indent_chart.insert(ignore_permissions=True)
+	# Each of the three charts below is wrapped in its own try/except --
+	# confirmed live (2026-11-30) that a single chart's insert() failing
+	# (e.g. a stale frappe.db.exists("DocType", ...) read mid-migrate,
+	# since this whole function runs inside one long migrate transaction,
+	# not a fresh request) aborted the rest of this function outright, so
+	# every chart declared AFTER the failing one silently never even got
+	# attempted on every subsequent migrate too -- the one failure, once
+	# it happened on a fresh/restored site, was permanent. Each chart is
+	# now independent: one failing is logged and skipped, never blocks
+	# its siblings, and self-heals the moment the real cause clears.
+	if not frappe.db.exists("Dashboard Chart", "Indents by Status"):
+		try:
+			indent_chart = frappe.new_doc("Dashboard Chart")
+			indent_chart.chart_name = "Indents by Status"
+			indent_chart.chart_type = "Group By"
+			indent_chart.document_type = "Indent"
+			indent_chart.group_by_type = "Count"
+			indent_chart.group_by_based_on = "indent_status"
+			indent_chart.type = "Donut"
+			indent_chart.filters_json = json.dumps([["Indent", "docstatus", "!=", 2]])
+			indent_chart.is_public = 1
+			indent_chart.module = MODULE
+			indent_chart.insert(ignore_permissions=True)
+		except Exception:
+			frappe.db.rollback()
+			frappe.log_error(title="setup_commercial_charts: Indents by Status")
 
 	# Purchase Order is core ERPNext, not this app's own doctype, but the
 	# Commercial team now raises these directly from the Comparative
@@ -1062,35 +1076,41 @@ def setup_commercial_charts():
 	if frappe.db.exists("DocType", "Purchase Order") and not frappe.db.exists(
 		"Dashboard Chart", "Purchase Orders by Status"
 	):
-		po_chart = frappe.new_doc("Dashboard Chart")
-		po_chart.chart_name = "Purchase Orders by Status"
-		po_chart.chart_type = "Group By"
-		po_chart.document_type = "Purchase Order"
-		po_chart.group_by_type = "Count"
-		po_chart.group_by_based_on = "status"
-		po_chart.type = "Donut"
-		po_chart.filters_json = json.dumps([["Purchase Order", "docstatus", "!=", 2]])
-		po_chart.is_public = 1
-		po_chart.module = MODULE
-		po_chart.insert(ignore_permissions=True)
+		try:
+			po_chart = frappe.new_doc("Dashboard Chart")
+			po_chart.chart_name = "Purchase Orders by Status"
+			po_chart.chart_type = "Group By"
+			po_chart.document_type = "Purchase Order"
+			po_chart.group_by_type = "Count"
+			po_chart.group_by_based_on = "status"
+			po_chart.type = "Donut"
+			po_chart.filters_json = json.dumps([["Purchase Order", "docstatus", "!=", 2]])
+			po_chart.is_public = 1
+			po_chart.module = MODULE
+			po_chart.insert(ignore_permissions=True)
+		except Exception:
+			frappe.db.rollback()
+			frappe.log_error(title="setup_commercial_charts: Purchase Orders by Status")
 
 	# This app's own real revenue doctype -- Outstanding Commission (the
 	# number card above) is the total still owed; this is the same data
 	# broken down by where each one actually is in its own lifecycle.
-	if frappe.db.exists("DocType", "Commission Invoice") and not frappe.db.exists(
-		"Dashboard Chart", "Commission Invoices by Status"
-	):
-		ci_chart = frappe.new_doc("Dashboard Chart")
-		ci_chart.chart_name = "Commission Invoices by Status"
-		ci_chart.chart_type = "Group By"
-		ci_chart.document_type = "Commission Invoice"
-		ci_chart.group_by_type = "Count"
-		ci_chart.group_by_based_on = "commission_status"
-		ci_chart.type = "Donut"
-		ci_chart.filters_json = json.dumps([["Commission Invoice", "docstatus", "!=", 2]])
-		ci_chart.is_public = 1
-		ci_chart.module = MODULE
-		ci_chart.insert(ignore_permissions=True)
+	if not frappe.db.exists("Dashboard Chart", "Commission Invoices by Status"):
+		try:
+			ci_chart = frappe.new_doc("Dashboard Chart")
+			ci_chart.chart_name = "Commission Invoices by Status"
+			ci_chart.chart_type = "Group By"
+			ci_chart.document_type = "Commission Invoice"
+			ci_chart.group_by_type = "Count"
+			ci_chart.group_by_based_on = "commission_status"
+			ci_chart.type = "Donut"
+			ci_chart.filters_json = json.dumps([["Commission Invoice", "docstatus", "!=", 2]])
+			ci_chart.is_public = 1
+			ci_chart.module = MODULE
+			ci_chart.insert(ignore_permissions=True)
+		except Exception:
+			frappe.db.rollback()
+			frappe.log_error(title="setup_commercial_charts: Commission Invoices by Status")
 
 
 def setup_logistics_charts():
@@ -4097,8 +4117,8 @@ def backfill_commission_invoice_indent_value():
 		inner join `tabCommission Invoice Component` cic on cic.parent = ci.name
 		where ci.docstatus = 1
 			and cic.component_type = 'Percentage of Indent Value'
-			and flt(cic.percentage) > 0
-			and flt(cic.amount) = 0
+			and cic.percentage > 0
+			and (cic.amount is null or cic.amount = 0)
 		""",
 		as_dict=True,
 	)
