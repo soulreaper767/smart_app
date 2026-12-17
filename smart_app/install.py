@@ -2374,6 +2374,31 @@ def _set_property_setter(doctype, fieldname, property_name, value, property_type
 	).insert(ignore_permissions=True)
 
 
+def _set_doctype_property_setter(doctype, property_name, value, property_type):
+	"""Same idea as _set_property_setter above, but for a property on the
+	DocType itself (doctype_or_field="DocType", no field_name) -- e.g.
+	default_print_format on a core doctype, where a direct frappe.get_doc(
+	"DocType", ...).save() throws CannotCreateStandardDoctypeError outside
+	Developer Mode."""
+	existing = frappe.db.get_value(
+		"Property Setter",
+		{"doc_type": doctype, "property": property_name, "doctype_or_field": "DocType"},
+		"value",
+	)
+	if existing == value:
+		return
+	frappe.get_doc(
+		{
+			"doctype": "Property Setter",
+			"doctype_or_field": "DocType",
+			"doc_type": doctype,
+			"property": property_name,
+			"value": value,
+			"property_type": property_type,
+		}
+	).insert(ignore_permissions=True)
+
+
 # ---------------------------------------------------------------------------
 # Pharmacopeia / Item Grade as editable dropdowns everywhere in the pipeline
 # -- Inquiry, Quotation, Request for Quotation, Supplier Quotation, Sales
@@ -3747,10 +3772,17 @@ def setup_supplier_quotation_print_format():
 	elif changed:
 		pf.save(ignore_permissions=True)
 
-	dt = frappe.get_doc("DocType", "Supplier Quotation")
-	if dt.default_print_format != "Supplier Quotation Standard":
-		dt.default_print_format = "Supplier Quotation Standard"
-		dt.save(ignore_permissions=True)
+	# Supplier Quotation is a core (standard) DocType, not owned by this
+	# app -- unlike Indent (default_print_format baked straight into this
+	# app's own indent.json), a direct dt.save() here throws
+	# CannotCreateStandardDoctypeError outside Developer Mode. A
+	# doctype-level Property Setter is the real, non-developer-mode way to
+	# override a core doctype's own property (same mechanism
+	# _set_property_setter already uses per-field, just without a
+	# field_name).
+	_set_doctype_property_setter(
+		"Supplier Quotation", "default_print_format", "Supplier Quotation Standard", "Data"
+	)
 
 
 # ---------------------------------------------------------------------------
