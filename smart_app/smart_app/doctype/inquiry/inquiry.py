@@ -417,7 +417,7 @@ def _best_effort_item_supplier(item_code):
 	) or frappe.db.get_value("Item Supplier", {"parent": item_code}, "supplier")
 
 
-def _append_rfq_item(rfq, item_code, qty):
+def _append_rfq_item(rfq, item_code, qty, inquiry_item_name=None):
 	"""Shared by both create_request_for_quotation and
 	get_request_for_quotation_data below: append one (item_code, qty) pair
 	-- an Inquiry Item's own fields -- as a Request for Quotation Item row.
@@ -440,7 +440,14 @@ def _append_rfq_item(rfq, item_code, qty):
 	before an RFQ can even be built at all (2026-11-01 correction: this
 	function used to hard-block RFQ creation entirely the moment not one
 	single item had a Supplier on file yet -- see
-	_populate_rfq_suppliers_and_template's own docstring)."""
+	_populate_rfq_suppliers_and_template's own docstring).
+
+	`inquiry_item` (Custom Field, setup_quotation_integration) is this
+	row's item-wise trace back to the specific Inquiry Item it was fetched
+	from (BRD FR-03, Dec 2026 RFQ/Supplier Quotation enhancements) --
+	`rfq.inquiry` above only traces the whole RFQ header-wise; this is the
+	per-row equivalent, passed in by the caller since that's the only place
+	which Inquiry Item row this came from is known."""
 	item = frappe.db.get_value("Item", item_code, ["stock_uom", "is_stock_item"], as_dict=True)
 	if not item:
 		return
@@ -462,6 +469,7 @@ def _append_rfq_item(rfq, item_code, qty):
 			"conversion_factor": 1,
 			"warehouse": warehouse,
 			"supplier": _best_effort_item_supplier(item_code),
+			"inquiry_item": inquiry_item_name,
 		},
 	)
 
@@ -586,11 +594,21 @@ def _build_rfq_from_inquiry(inquiry):
 	rfq.company = inquiry.company
 	rfq.transaction_date = frappe.utils.today()
 	rfq.inquiry = inquiry.name
+	# BRD FR-04 (Dec 2026 RFQ/Supplier Quotation enhancements): the Inquiry's
+	# Customer must carry forward, with that reference, all the way to
+	# Supplier Quotation. `customer` (Custom Field, setup_quotation_
+	# integration) is the carrier -- Frappe's own generic doc-mapper copies
+	# any same-named field it finds on both sides automatically when a
+	# Supplier Quotation is made from this RFQ (core
+	# make_supplier_quotation_from_rfq has no field_map entry restricting
+	# it), and validate_supplier_quotation_trading_fields (utils.py) is a
+	# defensive fallback for whenever that doesn't happen to fire.
+	rfq.customer = inquiry.inquiry_source
 
 	for row in inquiry.items:
 		if not row.item:
 			continue
-		_append_rfq_item(rfq, row.item, row.qty)
+		_append_rfq_item(rfq, row.item, row.qty, inquiry_item_name=row.name)
 
 	_populate_rfq_suppliers_and_template(rfq)
 	return rfq
@@ -677,6 +695,7 @@ def get_request_for_quotation_data(inquiry_name):
 		"company": rfq.company,
 		"transaction_date": rfq.transaction_date,
 		"inquiry": rfq.get("inquiry"),
+		"customer": rfq.get("customer"),
 		"email_template": rfq.get("email_template"),
 		"message_for_supplier": rfq.get("message_for_supplier"),
 		"mfs_html": rfq.get("mfs_html"),
@@ -692,6 +711,7 @@ def get_request_for_quotation_data(inquiry_name):
 				"conversion_factor": d.conversion_factor,
 				"warehouse": d.warehouse,
 				"supplier": d.supplier,
+				"inquiry_item": d.inquiry_item,
 			}
 			for d in rfq.items
 		],

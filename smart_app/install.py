@@ -211,6 +211,13 @@ COMMERCIAL_SHORTCUTS = [
 		"doc_view": "List",
 		"color": "#22C55E",
 	},
+	{
+		"label": "Customer Item Manufacturers",
+		"type": "DocType",
+		"link_to": "Customer Item Manufacturer",
+		"doc_view": "List",
+		"color": "#22C55E",
+	},
 	{"label": "Purchase Orders", "type": "DocType", "link_to": "Purchase Order", "doc_view": "List", "color": "#A855F7"},
 	{"label": "Sales Orders", "type": "DocType", "link_to": "Sales Order", "doc_view": "List", "color": "#A855F7"},
 	{
@@ -342,6 +349,11 @@ def setup():
 	run_step(grant_inquiry_manager_workflow_access, "inquiry manager workflow access")
 	run_step(setup_module_profile, "restricted module profile")
 	run_step(setup_quotation_integration, "quotation get-items-from + create-rfq integration")
+	run_step(
+		setup_supplier_quotation_trading_fields,
+		"supplier quotation customer/hs code/manufacturer fields (BRD Dec 2026)",
+	)
+	run_step(setup_supplier_quotation_print_format, "supplier quotation print format (BRD Dec 2026)")
 	run_step(setup_sales_pipeline_integration, "sales order/invoice get-items-from + create-indent integration")
 	run_step(setup_item_master_columns, "item master columns (UOM/pharmacopeia/grade)")
 	run_step(setup_item_variant_dropdowns, "pharmacopeia/grade as editable dropdowns everywhere")
@@ -1752,6 +1764,7 @@ frappe.ui.form.on("Request for Quotation", {
 									frm.set_value("company", data.company);
 									frm.set_value("transaction_date", data.transaction_date);
 									frm.set_value("inquiry", data.inquiry);
+									frm.set_value("customer", data.customer);
 									frm.set_value("email_template", data.email_template);
 									frm.set_value("message_for_supplier", data.message_for_supplier);
 									frm.set_value("mfs_html", data.mfs_html);
@@ -1971,6 +1984,17 @@ def setup_quotation_integration():
 		_set_property_setter("Request for Quotation", "quotation", "read_only", "1", "Check")
 		_set_property_setter("Request for Quotation", "inquiry", "hidden", "1", "Check")
 
+		# BRD FR-04 (Dec 2026 RFQ/Supplier Quotation enhancements): carries
+		# the Inquiry's own Customer forward through the RFQ so it can reach
+		# Supplier Quotation without retyping (see _build_rfq_from_inquiry,
+		# inquiry.py, and validate_supplier_quotation_trading_fields,
+		# utils.py). Visible but read-only -- same treatment as `quotation`
+		# above, it's set by code, never hand-picked.
+		_add_custom_field(
+			"Request for Quotation", "customer", "Customer", "Customer", insert_after="quotation"
+		)
+		_set_property_setter("Request for Quotation", "customer", "read_only", "1", "Check")
+
 		# Internal -- ticked only by the "Submit & Send to Suppliers" button
 		# (RFQ_CLIENT_SCRIPT_JS) just before frm.savesubmit(), so it's part
 		# of that one save+submit request. CustomRequestForQuotation.on_submit
@@ -2013,11 +2037,140 @@ def setup_quotation_integration():
 			_set_property_setter("Request for Quotation Item", "supplier", "in_list_view", "1", "Check")
 			_set_property_setter("Request for Quotation Item", "supplier", "columns", "2", "Int")
 
+			# BRD FR-03 (Dec 2026 RFQ/Supplier Quotation enhancements): the
+			# item-wise half of "RFQ must keep a reference to the source
+			# Inquiry, header-wise and item-wise" -- `inquiry` (hidden,
+			# above) is the header-wise reference; this is which specific
+			# Inquiry Item row each RFQ Item row was fetched from (set in
+			# _append_rfq_item, inquiry.py). Internal trace data, never
+			# hand-edited.
+			_add_custom_field(
+				"Request for Quotation Item",
+				"inquiry_item",
+				"Inquiry Item",
+				None,
+				insert_after="supplier",
+				fieldtype="Data",
+			)
+			_set_property_setter("Request for Quotation Item", "inquiry_item", "hidden", "1", "Check")
+			_set_property_setter("Request for Quotation Item", "inquiry_item", "read_only", "1", "Check")
+
 		_upsert_client_script(
 			"Inquiry - Commercial Pipeline (Request for Quotation)",
 			"Request for Quotation",
 			RFQ_CLIENT_SCRIPT_JS,
 		)
+
+
+# ---------------------------------------------------------------------------
+# Supplier Quotation: Customer / HS Code / Manufacturer (BRD "Inquiry to
+# Supplier Quotation Enhancements", Dec 12 2026, Hamza Hamdani). FR-07 to
+# FR-17. See validate_supplier_quotation_trading_fields (utils.py) for the
+# real mandatory-field enforcement this only sets up the fields/query for.
+# ---------------------------------------------------------------------------
+
+SUPPLIER_QUOTATION_CLIENT_SCRIPT_JS = """
+frappe.ui.form.on("Supplier Quotation", {
+	refresh: function (frm) {
+		// FR-15: the Manufacturer link only ever offers names already on
+		// file for THIS row's Item and the document's own Customer (the
+		// Customer Item Manufacturer master, get_manufacturers_for_item_
+		// customer in utils.py) -- never every Manufacturer in the system.
+		frm.set_query("manufacturer", "items", function (doc, cdt, cdn) {
+			var row = locals[cdt][cdn];
+			return {
+				query: "smart_app.smart_app.utils.get_manufacturers_for_item_customer",
+				filters: { item_code: row.item_code, customer: doc.customer },
+			};
+		});
+
+		// Best-effort fill for every row already on the form (rows that
+		// arrived via the "Make From" Request for Quotation mapper, which
+		// doesn't fire a client-side item_code change event) -- mirrors
+		// what validate_supplier_quotation_trading_fields does server-side
+		// on save, just shown immediately rather than only after Save.
+		(frm.doc.items || []).forEach(function (row) {
+			if (!row.item_code || (row.hs_code && row.manufacturer)) return;
+			smart_app_fill_supplier_quotation_row(frm, row.doctype, row.name);
+		});
+	},
+});
+
+frappe.ui.form.on("Supplier Quotation Item", {
+	item_code: function (frm, cdt, cdn) {
+		smart_app_fill_supplier_quotation_row(frm, cdt, cdn);
+	},
+});
+
+function smart_app_fill_supplier_quotation_row(frm, cdt, cdn) {
+	var row = locals[cdt][cdn];
+	if (!row.item_code) return;
+
+	frappe.call({
+		method: "smart_app.smart_app.utils.get_supplier_quotation_row_defaults",
+		args: { item_code: row.item_code, customer: frm.doc.customer },
+		callback: function (r) {
+			if (!r.message) return;
+			if (r.message.hs_code && !row.hs_code) {
+				frappe.model.set_value(cdt, cdn, "hs_code", r.message.hs_code);
+			}
+			// FR-16: only when exactly one Manufacturer matches -- two or
+			// more is left blank for the user to pick via the Link field.
+			if (r.message.manufacturer && !row.manufacturer) {
+				frappe.model.set_value(cdt, cdn, "manufacturer", r.message.manufacturer);
+			}
+		},
+	});
+}
+"""
+
+
+def setup_supplier_quotation_trading_fields():
+	if not frappe.db.exists("DocType", "Supplier Quotation"):
+		return
+
+	# FR-07/08/09: Customer, mandatory, read-only -- fetched automatically
+	# (Inquiry -> RFQ -> Supplier Quotation, see _build_rfq_from_inquiry
+	# and validate_supplier_quotation_trading_fields). Placed right under
+	# Supplier so both parties show together in the header (FR-23).
+	_add_custom_field(
+		"Supplier Quotation", "customer", "Customer", "Customer", insert_after="supplier_name"
+	)
+	_set_property_setter("Supplier Quotation", "customer", "reqd", "1", "Check")
+	_set_property_setter("Supplier Quotation", "customer", "read_only", "1", "Check")
+
+	if frappe.db.exists("DocType", "Supplier Quotation Item"):
+		# FR-10 to FR-13: HS Code -- plain editable Data field (same
+		# "best-effort auto-filled, always correctable" treatment as
+		# Indent Item's own hs_code; see _best_effort_hs_code, indent.py),
+		# `reqd` here is a defensive backstop only -- the real mandatory
+		# check, with FR-13's row+item message, is validate_supplier_
+		# quotation_trading_fields (utils.py).
+		_add_custom_field(
+			"Supplier Quotation Item", "hs_code", "HS Code", None, insert_after="item_name", fieldtype="Data"
+		)
+		_set_property_setter("Supplier Quotation Item", "hs_code", "in_list_view", "1", "Check")
+		_set_property_setter("Supplier Quotation Item", "hs_code", "columns", "2", "Int")
+		_set_property_setter("Supplier Quotation Item", "hs_code", "reqd", "1", "Check")
+
+		# FR-14/FR-17: Manufacturer -- reuses core ERPNext's own
+		# `manufacturer` field on Supplier Quotation Item (Link to the
+		# core Manufacturer master) rather than adding a second, parallel
+		# field, per the BRD's own note ("any standard manufacturer field
+		# on the item row should be reused ... to avoid two fields") --
+		# it exists already, just not shown in the grid by default. Its
+		# options are scoped to this app's own Customer Item Manufacturer
+		# master via SUPPLIER_QUOTATION_CLIENT_SCRIPT_JS's frm.set_query,
+		# not core's own (unscoped) default.
+		_set_property_setter("Supplier Quotation Item", "manufacturer", "in_list_view", "1", "Check")
+		_set_property_setter("Supplier Quotation Item", "manufacturer", "columns", "2", "Int")
+		_set_property_setter("Supplier Quotation Item", "manufacturer", "reqd", "1", "Check")
+
+	_upsert_client_script(
+		"Inquiry - Trading Pipeline (Supplier Quotation)",
+		"Supplier Quotation",
+		SUPPLIER_QUOTATION_CLIENT_SCRIPT_JS,
+	)
 
 
 # ---------------------------------------------------------------------------
@@ -3387,6 +3540,217 @@ result without going through that heuristic at all. -->
 		pf.insert(ignore_permissions=True)
 	elif changed:
 		pf.save(ignore_permissions=True)
+
+
+def setup_supplier_quotation_print_format():
+	"""BRD FR-23 to FR-27 (Dec 12 2026): Customer in the header, HS Code
+	and Manufacturer Name per item row, company letterhead, values matching
+	the saved document row by row. Same corporate design system/letterhead
+	mechanism as Indent Standard (see that function's own comments for the
+	full reasoning on the @page/.print-format margin duplication and the
+	print-format-gutter/body selector overrides) -- not re-tuned against a
+	live wkhtmltopdf render for single-page fit the way Indent Standard
+	was, since a Supplier Quotation's own item count/page budget hasn't
+	been stress-tested yet; verify a real render on deployment and tighten
+	further if it ever runs past one page."""
+	if not frappe.db.exists("DocType", "Supplier Quotation"):
+		return
+
+	html = (
+		r"""
+<div class="supplier-quotation-print">
+<style>
+	@page { size: A4; margin: 43mm 9mm 35.5mm; }
+
+	.print-format {
+		margin-top: 43mm;
+		margin-bottom: 35.5mm;
+		margin-left: 9mm;
+		margin-right: 9mm;
+	}
+
+	div.print-format-gutter > .print-format,
+	body > .print-format {
+		margin: auto !important;
+		width: auto !important;
+	}
+
+	.supplier-quotation-print {
+		font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
+		font-size: 8px;
+		line-height: 1.2;
+		color: #1e293b;
+	}
+	.supplier-quotation-print b, .supplier-quotation-print strong { color: #0f172a; }
+
+	.supplier-quotation-print .doc-title {
+		text-align: center;
+		font-size: 14px;
+		font-weight: 700;
+		letter-spacing: 2px;
+		color: #0f172a;
+		margin: 0 0 6px;
+		padding-bottom: 4px;
+		border-bottom: 1.5px solid #00a650;
+	}
+
+	.supplier-quotation-print table {
+		border-collapse: collapse;
+		table-layout: fixed;
+		width: 100%;
+		margin-bottom: 4px;
+		border: 1px solid #c7cfd6;
+	}
+	.supplier-quotation-print th, .supplier-quotation-print td {
+		border: 1px solid #e2e8f0;
+		padding: 2px 4px;
+		vertical-align: top;
+		overflow-wrap: break-word;
+		word-break: break-word;
+	}
+
+	.supplier-quotation-print .label-cell {
+		font-weight: 600;
+		background: #f8fafb;
+		color: #55606e;
+		font-size: 7px;
+		text-transform: uppercase;
+		letter-spacing: 0.3px;
+	}
+
+	.supplier-quotation-print .section-head {
+		background: #00a650;
+		color: #ffffff;
+		font-size: 7.5px;
+		font-weight: 700;
+		text-transform: uppercase;
+		letter-spacing: 0.6px;
+		padding: 2.5px 4px;
+		border: 1px solid #00a650;
+		border-bottom: 1.5px solid #00804a;
+	}
+
+	.supplier-quotation-print .notes {
+		font-size: 7.5px;
+		color: #334155;
+		page-break-inside: avoid;
+	}
+	.supplier-quotation-print .notes .heading {
+		display: block;
+		font-size: 7.3px;
+		font-weight: 700;
+		text-transform: uppercase;
+		letter-spacing: 0.3px;
+		color: #00a650;
+		margin-bottom: 2px;
+	}
+
+	.supplier-quotation-print .items-table th {
+		background: #eefaf2;
+		color: #0f172a;
+		font-size: 7px;
+		font-weight: 700;
+		text-transform: uppercase;
+		letter-spacing: 0.3px;
+		text-align: left;
+		border-bottom: 1.3px solid #00a650;
+	}
+	.supplier-quotation-print .items-table td.num, .supplier-quotation-print .items-table th.num {
+		text-align: right;
+	}
+	.supplier-quotation-print .items-table .row-alt { background: #fafbfc; }
+</style>
+"""
+		+ PRINT_FORMAT_LETTERHEAD_HEADER
+		+ r"""
+<div class="doc-title">Supplier Quotation</div>
+
+<table>
+	<colgroup>
+		<col style="width: 15%;"><col style="width: 19%;">
+		<col style="width: 13%;"><col style="width: 17%;">
+		<col style="width: 13%;"><col style="width: 23%;">
+	</colgroup>
+	<tr>
+		<td class="label-cell">Supplier Quotation No</td><td><b>{{ doc.name }}</b></td>
+		<td class="label-cell">Date</td><td>{{ frappe.utils.formatdate(doc.transaction_date) }}</td>
+		<td class="label-cell">Valid Till</td><td>{{ frappe.utils.formatdate(doc.valid_till) if doc.valid_till else "" }}</td>
+	</tr>
+	<tr>
+		<td class="label-cell">Supplier</td><td>{{ doc.supplier_name or doc.supplier or "" }}</td>
+		<td class="label-cell">Customer</td><td>{{ doc.customer or "" }}</td>
+		<td class="label-cell">Currency</td><td>{{ doc.currency or "" }}</td>
+	</tr>
+</table>
+
+<table class="items-table">
+	<colgroup>
+		<col style="width: 6%;"><col style="width: 30%;"><col style="width: 10%;">
+		<col style="width: 9%;"><col style="width: 11%;"><col style="width: 12%;">
+		<col style="width: 11%;"><col style="width: 11%;">
+	</colgroup>
+	<tr><td class="section-head" colspan="8">Items</td></tr>
+	<tr>
+		<th>#</th>
+		<th>Item</th>
+		<th>HS Code</th>
+		<th>UOM</th>
+		<th class="num">Qty</th>
+		<th class="num">Rate</th>
+		<th class="num">Amount</th>
+		<th>Manufacturer</th>
+	</tr>
+	{% for row in doc.items %}
+	<tr{% if loop.index is even %} class="row-alt"{% endif %}>
+		<td>{{ row.idx }}</td>
+		<td>{{ row.item_name or row.item_code }}</td>
+		<td>{{ row.hs_code or "" }}</td>
+		<td>{{ row.uom or "" }}</td>
+		<td class="num">{{ row.qty }}</td>
+		<td class="num">{{ "%.2f"|format(row.rate or 0) }}</td>
+		<td class="num">{{ "%.2f"|format(row.amount or 0) }}</td>
+		<td>{{ row.manufacturer or "" }}</td>
+	</tr>
+	{% endfor %}
+</table>
+
+{% if doc.terms %}
+<div class="notes">
+	<span class="heading">Terms</span>
+	{{ doc.terms }}
+</div>
+{% endif %}
+"""
+		+ PRINT_FORMAT_LETTERHEAD_FOOTER
+		+ r"""
+</div>
+"""
+	).strip()
+
+	if frappe.db.exists("Print Format", "Supplier Quotation Standard"):
+		pf = frappe.get_doc("Print Format", "Supplier Quotation Standard")
+	else:
+		pf = frappe.new_doc("Print Format")
+		pf.name = "Supplier Quotation Standard"
+		pf.doc_type = "Supplier Quotation"
+		pf.module = MODULE
+		pf.print_format_type = "Jinja"
+		pf.standard = "No"
+		pf.disabled = 0
+
+	changed = pf.is_new() or pf.html != html or not pf.custom_format
+	pf.html = html
+	pf.custom_format = 1
+
+	if pf.is_new():
+		pf.insert(ignore_permissions=True)
+	elif changed:
+		pf.save(ignore_permissions=True)
+
+	dt = frappe.get_doc("DocType", "Supplier Quotation")
+	if dt.default_print_format != "Supplier Quotation Standard":
+		dt.default_print_format = "Supplier Quotation Standard"
+		dt.save(ignore_permissions=True)
 
 
 # ---------------------------------------------------------------------------

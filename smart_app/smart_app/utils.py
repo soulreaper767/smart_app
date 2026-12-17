@@ -888,3 +888,130 @@ def send_overdue_commission_reminders():
 		doc = frappe.get_doc("Commission Invoice", name)
 		if flt(doc.outstanding_amount) > 0:
 			send_commission_reminder_email(doc)
+
+
+# ---------------------------------------------------------------------------
+# Supplier Quotation trading fields -- Customer, HS Code, Manufacturer (BRD
+# "Inquiry to Supplier Quotation Enhancements", Dec 12 2026, Hamza Hamdani).
+# See setup_supplier_quotation_trading_fields (install.py) for the Custom
+# Fields/property setters/client script this backs.
+# ---------------------------------------------------------------------------
+
+
+def _matching_manufacturer_names(item_code, customer):
+	"""Every Manufacturer on file for this (Item, Customer) pair, per the
+	Customer Item Manufacturer master (FR-15/FR-18 to FR-22) -- shared by
+	the Link-field query (get_manufacturers_for_item_customer) and the
+	single-match auto-fill (get_supplier_quotation_row_defaults,
+	validate_supplier_quotation_trading_fields)."""
+	if not (item_code and customer):
+		return []
+	return frappe.get_all(
+		"Customer Item Manufacturer",
+		filters={"item": item_code, "customer": customer},
+		pluck="manufacturer",
+		order_by="manufacturer",
+	)
+
+
+@frappe.whitelist()
+def get_manufacturers_for_item_customer(doctype, txt, searchfield, start, page_len, filters):
+	"""Link-field query for Supplier Quotation Item's own (core ERPNext)
+	`manufacturer` field (FR-14/FR-15) -- reused as-is rather than adding a
+	second, parallel Manufacturer field (see Customer Item Manufacturer's
+	own field description for why). Registered via
+	SUPPLIER_QUOTATION_CLIENT_SCRIPT_JS's frm.set_query, scoped to that
+	row's own item_code and the parent document's customer -- an
+	Item/Customer pair with no Customer Item Manufacturer records on file
+	yet correctly shows an empty list; that gap is what that master data
+	is for, not a bug here."""
+	import json
+
+	if isinstance(filters, str):
+		filters = json.loads(filters)
+	filters = filters or {}
+
+	names = _matching_manufacturer_names(filters.get("item_code"), filters.get("customer"))
+	if not names:
+		return []
+
+	return frappe.db.sql(
+		"""
+		select name, full_name
+		from `tabManufacturer`
+		where name in %(names)s
+			and (name like %(txt)s or full_name like %(txt)s)
+		order by name
+		limit %(page_len)s offset %(start)s
+		""",
+		{"names": names, "txt": f"%{txt}%", "start": start, "page_len": page_len},
+	)
+
+
+@frappe.whitelist()
+def get_supplier_quotation_row_defaults(item_code, customer=None):
+	"""Called from SUPPLIER_QUOTATION_CLIENT_SCRIPT_JS whenever a Supplier
+	Quotation Item row's item_code changes -- best-effort HS Code (FR-12,
+	same `_best_effort_hs_code` helper Indent/Supplier Comparative
+	Statement already use) plus the Manufacturer, auto-filled only when
+	exactly one match exists for this (Item, Customer) pair (FR-16); two or
+	more matches are left for the user to pick via the Link field's own
+	query instead of guessing which one is meant."""
+	from smart_app.smart_app.doctype.indent.indent import _best_effort_hs_code
+
+	names = _matching_manufacturer_names(item_code, customer)
+	return {
+		"hs_code": _best_effort_hs_code(item_code),
+		"manufacturer": names[0] if len(names) == 1 else None,
+	}
+
+
+def validate_supplier_quotation_trading_fields(doc, method=None):
+	"""Supplier Quotation.validate (hooks.py). Enforces FR-08 (Customer
+	mandatory), FR-11 (HS Code mandatory, named row+item in the message per
+	FR-13) and FR-17 (Manufacturer mandatory) as real, un-skippable checks
+	-- the Custom Field/property-setter `reqd` flags (setup_supplier_
+	quotation_trading_fields, install.py) are a defensive backstop only,
+	since a plain `reqd` failure on a child table doesn't name the specific
+	row/item the way FR-13 asks for.
+
+	Fetching `customer` here (not just via the generic doc-mapper +
+	fetch_from on Make-from-RFQ, which already covers the normal path --
+	see _build_rfq_from_inquiry's own docstring, inquiry.py) is the
+	defensive fallback for whenever that doesn't happen to fire -- a
+	Supplier Quotation created some other way than the standard "Make"
+	button, for instance."""
+	if not doc.customer:
+		rfq_name = next((row.request_for_quotation for row in doc.items if row.request_for_quotation), None)
+		if rfq_name:
+			doc.customer = frappe.db.get_value("Request for Quotation", rfq_name, "customer")
+
+	if not doc.customer:
+		frappe.throw(
+			frappe._(
+				"Customer could not be determined. Create this Supplier Quotation from a Request "
+				"for Quotation that traces back to an Inquiry with a Customer."
+			)
+		)
+
+	from smart_app.smart_app.doctype.indent.indent import _best_effort_hs_code
+
+	for idx, row in enumerate(doc.items, start=1):
+		if not row.item_code:
+			continue
+
+		if not row.hs_code:
+			row.hs_code = _best_effort_hs_code(row.item_code)
+		if not row.hs_code:
+			frappe.throw(
+				frappe._("Row #{0}: HS Code is required for item {1}.").format(idx, row.item_code)
+			)
+
+		if not row.manufacturer:
+			matches = _matching_manufacturer_names(row.item_code, doc.customer)
+			if len(matches) == 1:
+				row.manufacturer = matches[0]
+		if not row.manufacturer:
+			frappe.throw(
+				frappe._("Row #{0}: Manufacturer is required for item {1}.").format(idx, row.item_code)
+			)

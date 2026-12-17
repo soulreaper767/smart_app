@@ -103,6 +103,10 @@ doc_events = {
 	},
 	"Supplier Quotation": {
 		"on_submit": "smart_app.smart_app.utils.sync_item_prices_from_supplier_quotation",
+		# BRD "Inquiry to Supplier Quotation Enhancements" (Dec 12 2026):
+		# Customer/HS Code/Manufacturer mandatory-field enforcement -- see
+		# validate_supplier_quotation_trading_fields's own docstring.
+		"validate": "smart_app.smart_app.utils.validate_supplier_quotation_trading_fields",
 	},
 	"Purchase Order": {
 		# before_validate -- see the identical reasoning on Quotation above.
